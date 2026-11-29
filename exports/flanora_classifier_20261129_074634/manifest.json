@@ -1,0 +1,23 @@
+{
+  "created_utc": "2026-11-29T07:46:34.774151+00:00",
+  "source_model_dir": "F:\\Floor\\Trial\\models\\tfidf_qty_out_t",
+  "source_model_sha256": "574dc7d476fd558a83841c4f961ce588040eb6bea4c6a63dc8985dc0d52314b9",
+  "python": "3.12.4",
+  "scikit_learn": "1.9.1",
+  "joblib": "1.6.0",
+  "bundled_code_modules": [
+    "config",
+    "train_tfidf_baseline"
+  ],
+  "files": {
+    "config.py": "3053a1384dea69f07d5654d9eda7bb0b2e5ec6c4d51118cec30db2838ab66211",
+    "metadata.json": "41db615a6c0fa5d3c10d8d24ce0b9cb525e97ab072b943decf15eb77d02716c7",
+    "metrics.json": "b9abc9ed26eee714a5fbb34c02318154886d62d27fc7ecb4a3a4f3a237012484",
+    "model.joblib": "574dc7d476fd558a83841c4f961ce588040eb6bea4c6a63dc8985dc0d52314b9",
+    "predictor.py": "e6eedc5a2a0ea3d41fdb731eb641c8941f1e9340c9c8e4902ce6ced61b2ba218",
+    "requirements.txt": "622590ff80fe19fcdeecfeb4674437cfdadd1c8447eae6f3883183bfce6b62db",
+    "self_test.json": "e9cd6afb6318d274fc29cbaa5763f918f2a55f128713b8bd65141cf770906e1b",
+    "train_tfidf_baseline.py": "036f22d6f975f3f6e904258dd22d82c546646ebae33f735f33c3ae104013d712"
+  },
+  "note": "Load with the same scikit-learn version listed here."
+}

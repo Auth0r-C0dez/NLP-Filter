@@ -1,0 +1,18 @@
+{
+  "model_type": "word_char_tfidf_plus_quantity_features_logistic_regression",
+  "model_file": "model.joblib",
+  "feature_module": "train_tfidf_baseline",
+  "label_names": {
+    "0": "0 bedroom",
+    "1": "1 bedroom",
+    "2": "2 bedrooms",
+    "3": "3 bedrooms",
+    "4": "4 bedrooms",
+    "5": "5 bedrooms",
+    "6": "not related to floor planning or architecture in general"
+  },
+  "input_field": "text",
+  "prediction_field": "label",
+  "training_data": "F:\\Floor\\Trial\\out_t\\train.jsonl",
+  "real_evaluation_used_for_training": false
+}
