@@ -1,16 +1,20 @@
 """Train and evaluate a seven-class TF-IDF + quantity-feature Logistic Regression baseline.
 
-Improvements over the plain TF-IDF baseline:
-  * a rule-based bedroom-count parser feeds explicit count features to the model
-    (digits, number words, BHK/BR forms, "2+1 BHK", counts summed across mentions)
-  * optional hyper-parameter tuning that uses the validation split ONLY
-  * rule-only diagnostic accuracy and per-split error CSVs
+Features:
+  * rule-based bedroom-count parser that follows the project's labeling rules
+    (guest rooms / kids rooms count as bedrooms), tolerates typos, and understands
+    "2 bedrooms", "bedrooms: 2", "3BHK", "2+1 BHK" and counts summed across mentions
+  * parsed count is fed to the model as explicit features
+  * optional hybrid override (parser count wins when the model predicts a bedroom class)
+  * optional tuning that uses the validation split ONLY
+  * rule-only / hybrid diagnostics and per-split error CSVs
 """
 import argparse
 import csv
 import json
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from itertools import product
 from pathlib import Path
 
@@ -31,51 +35,138 @@ PROJECT_DIR = Path(__file__).resolve().parent
 CLASS_IDS = list(range(len(cfg.LABEL_NAMES)))
 
 # --------------------------------------------------------------------------
-# Bedroom-count parser (shared with predict_tfidf_baseline.py)
+# Bedroom-count parser (also imported by predict_tfidf_baseline.py)
 # --------------------------------------------------------------------------
 NUMBER_WORDS = {
     "zero": 0, "no": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
     "twelve": 12,
 }
-BED_KEYWORDS = {"bedroom", "bedrooms", "bhk", "bhks", "br", "brs",
-                "bdrm", "bdrms", "bedrm", "bedrms"}
-# Words that end a number->bedroom lookback so "2 bathrooms and a bedroom"
-# does not turn into "2 bedrooms".
-BLOCKERS = {"and", "with", "plus", "bathroom", "bathrooms", "bath", "baths",
-            "kitchen", "kitchens", "hall", "halls", "living", "room", "rooms",
-            "study", "office", "garage", "balcony", "sqft", "sq", "ft"}
-MAX_LOOKBACK = 4
 MAX_REASONABLE = 20
-TOTAL_BUCKETS = 7  # totals 0..5 get their own column, 6 means "6 or more"
+MAX_SKIP = 2          # modifier words allowed between a number and its room word
+TOTAL_BUCKETS = 7     # totals 0..5 get a column each, 6 means "6 or more"
 
+BED_EXACT = {"bed", "beds", "bhk", "bhks", "br", "brs", "bdrm", "bdrms",
+             "bedrm", "bedrms"}
+BREAKERS = {",", ";", ":", "&", ".", "\n"}
+
+_STOP_BASE = {
+    "and", "with", "plus", "or", "in", "on", "of", "for", "at", "to", "by",
+    "from", "window", "windows", "floor", "floors", "storey", "story", "sq",
+    "sqft", "ft", "feet", "foot", "plot", "area", "budget", "lakh", "lakhs",
+    "wide", "north", "south", "east", "west", "side", "door", "room", "bath",
+    "bathroom", "toilet", "kitchen", "hall", "study", "office", "garage",
+    "balcony", "terrace", "porch", "laundry", "pooja", "servant", "store",
+    "utility", "dining", "living", "common", "home",
+}
+for _room in getattr(cfg, "OTHER_ROOMS", []):
+    _STOP_BASE.update(_room.lower().split())
+
+_TOKEN_RE = re.compile(r"\d+\.\d+|\d+|[a-z']+|[,;:&.\n]")
 _PLUS_RE = re.compile(r"(\d+)\s*\+\s*(\d+)(?=\s*-?\s*(?:bhk|br|bedroom))")
 _SPLIT_BED_RE = re.compile(r"\bbed\s+rooms?\b")
 
 
-def _normalise(text):
-    text = text.lower().replace("\u2011", "-")
+def _osa(a, b):
+    """Optimal-string-alignment edit distance (insert, delete, substitute, swap)."""
+    la, lb = len(a), len(b)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+@lru_cache(maxsize=None)
+def _is_bed_head(tok):
+    """'bedroom', 'bhk', 'br', ... including up to two typos in 'bedroom(s)'."""
+    if tok in BED_EXACT:
+        return True
+    if len(tok) < 5 or tok[0] != "b":
+        return False
+    return min(_osa(tok, "bedroom"), _osa(tok, "bedrooms")) <= 2
+
+
+@lru_cache(maxsize=None)
+def _is_room_word(tok):
+    if not 3 <= len(tok) <= 7:
+        return False
+    return min(_osa(tok, "room"), _osa(tok, "rooms")) <= 1
+
+
+@lru_cache(maxsize=None)
+def _is_guest_or_kids(tok):
+    """Words that turn a plain 'room' into a bedroom (guest room, kids room, ...)."""
+    t = tok.replace("'", "")
+    if len(t) < 3:
+        return False
+    if t in ("kid", "kids"):
+        return True
+    if min(_osa(t, w) for w in ("guest", "guests", "kids")) <= 1:
+        return True
+    return min(_osa(t, w) for w in ("children", "childrens")) <= 2
+
+
+def _is_stop(tok):
+    return tok in _STOP_BASE or tok.rstrip("s") in _STOP_BASE
+
+
+def _number(tok):
+    if tok.isdigit():
+        value = int(tok)
+        return value if value <= MAX_REASONABLE else None
+    return NUMBER_WORDS.get(tok)
+
+
+def _tokenize(text):
+    text = text.lower().replace("\u2019", "'").replace("\u2011", "-")
     text = _SPLIT_BED_RE.sub(
         lambda m: "bedrooms" if m.group(0).endswith("s") else "bedroom", text)
-    return _PLUS_RE.sub(lambda m: str(int(m.group(1)) + int(m.group(2))), text)
+    text = _PLUS_RE.sub(lambda m: str(int(m.group(1)) + int(m.group(2))), text)
+    return _TOKEN_RE.findall(text)
+
+
+def _quantity(tokens, i):
+    """Quantity attached to the bedroom word at position i, or None if unstated."""
+    # "bedrooms: 3" style
+    if i + 2 < len(tokens) and tokens[i + 1] == ":":
+        value = _number(tokens[i + 2])
+        if value is not None:
+            return value
+    # "3 master bedrooms" style: look back over at most MAX_SKIP modifier words
+    skipped = 0
+    for j in range(i - 1, -1, -1):
+        tok = tokens[j]
+        if tok in BREAKERS:
+            break
+        value = _number(tok)
+        if value is not None:
+            return value
+        if _is_stop(tok) or _is_bed_head(tok):
+            break
+        skipped += 1
+        if skipped > MAX_SKIP:
+            break
+    return None
 
 
 def extract_bedrooms(text):
     """Return (total_bedrooms, mention_count, explicit_number_count)."""
-    tokens = re.findall(r"\d+|[a-z]+", _normalise(text))
+    tokens = _tokenize(text)
     total = mentions = explicit = 0
-    for i, token in enumerate(tokens):
-        if token not in BED_KEYWORDS:
+    for i, tok in enumerate(tokens):
+        is_head = _is_bed_head(tok) or (
+            i > 0 and _is_room_word(tok) and _is_guest_or_kids(tokens[i - 1]))
+        if not is_head:
             continue
-        qty = None
-        for j in range(i - 1, max(i - MAX_LOOKBACK, 0) - 1, -1):
-            previous = tokens[j]
-            if previous in BED_KEYWORDS or previous in BLOCKERS:
-                break
-            value = int(previous) if previous.isdigit() else NUMBER_WORDS.get(previous)
-            if value is not None and value <= MAX_REASONABLE:
-                qty = value
-                break
+        qty = _quantity(tokens, i)
         if qty is None:
             qty = 1
         else:
@@ -83,6 +174,18 @@ def extract_bedrooms(text):
         total += qty
         mentions += 1
     return total, mentions, explicit
+
+
+def hybrid_predictions(model, texts):
+    """Model prediction, except the parser's count wins for bedroom-class predictions."""
+    predictions = model.predict(texts).tolist()
+    final = []
+    for text, label in zip(texts, predictions):
+        total, mentions, _ = extract_bedrooms(text)
+        if label != cfg.NOT_RELATED_ID and mentions > 0:
+            label = min(total, cfg.MAX_BEDROOM_CLASS)
+        final.append(label)
+    return final
 
 
 class QuantityFeatures(BaseEstimator, TransformerMixin):
@@ -158,7 +261,9 @@ def evaluate(model, rows):
     texts = [text for text, _ in rows]
     y_true = [label for _, label in rows]
     y_pred = model.predict(texts).tolist()
+    y_hybrid = hybrid_predictions(model, texts)
     matrix = confusion_matrix(y_true, y_pred, labels=CLASS_IDS)
+    hybrid_matrix = confusion_matrix(y_true, y_hybrid, labels=CLASS_IDS)
     report = classification_report(y_true, y_pred, labels=CLASS_IDS,
                                    target_names=cfg.LABEL_NAMES,
                                    output_dict=True, zero_division=0)
@@ -169,9 +274,13 @@ def evaluate(model, rows):
                                    average="macro", zero_division=0)),
         "weighted_f1": float(f1_score(y_true, y_pred, labels=CLASS_IDS,
                                       average="weighted", zero_division=0)),
+        "hybrid_accuracy": float(accuracy_score(y_true, y_hybrid)),
+        "hybrid_macro_f1": float(f1_score(y_true, y_hybrid, labels=CLASS_IDS,
+                                          average="macro", zero_division=0)),
         "per_class": {str(label): report[name]
                       for label, name in enumerate(cfg.LABEL_NAMES)},
         "confusion_matrix": matrix.tolist(),
+        "hybrid_confusion_matrix": hybrid_matrix.tolist(),
         "confusion_matrix_axes": {
             "rows": "actual label ID (0 through 6)",
             "columns": "predicted label ID (0 through 6)",
@@ -198,23 +307,28 @@ def write_confusion_csv(path, matrix):
 
 
 def write_error_csv(path, model, rows):
+    """Model-only errors plus the rows where the rule parser alone is wrong."""
     texts = [text for text, _ in rows]
     probabilities = model.predict_proba(texts)
     predictions = probabilities.argmax(axis=1)
     classes = list(model.classes_)
     with path.open("w", newline="", encoding="utf-8") as output:
         writer = csv.writer(output)
-        writer.writerow(["text", "actual", "predicted", "confidence", "parsed_bedrooms"])
+        writer.writerow(["kind", "text", "actual", "predicted", "confidence",
+                         "parsed_bedrooms"])
         for (text, label), pred_index, scores in zip(rows, predictions, probabilities):
             predicted = int(classes[pred_index])
+            parsed = extract_bedrooms(text)[0]
             if predicted != label:
-                writer.writerow([text, label, predicted, f"{scores[pred_index]:.3f}",
-                                 extract_bedrooms(text)[0]])
+                writer.writerow(["model", text, label, predicted,
+                                 f"{scores[pred_index]:.3f}", parsed])
+            if label != cfg.NOT_RELATED_ID and min(parsed, cfg.MAX_BEDROOM_CLASS) != label:
+                writer.writerow(["parser", text, label, "", "", parsed])
 
 
 def tune(args, train_rows, val_rows):
     """Pick C and quantity weight by validation macro-F1 only."""
-    c_grid, weight_grid = [0.5, 2.0, 8.0, 32.0], [1.0, 3.0, 6.0]
+    c_grid, weight_grid = [2.0, 8.0, 32.0, 128.0], [3.0, 6.0, 10.0]
     train_texts = [text for text, _ in train_rows]
     train_labels = [label for _, label in train_rows]
     best, table = None, []
@@ -224,7 +338,7 @@ def tune(args, train_rows, val_rows):
         model.fit(train_texts, train_labels)
         score = evaluate(model, val_rows)["macro_f1"]
         table.append({"C": c_value, "qty_weight": weight, "val_macro_f1": score})
-        print(f"  tune C={c_value:<5} qty_weight={weight:<4} val macro-F1={score:.4f}")
+        print(f"  tune C={c_value:<6} qty_weight={weight:<5} val macro-F1={score:.4f}")
         if best is None or score > best[0]:
             best = (score, c_value, weight, model)
     return best[1], best[2], best[3], table
@@ -239,9 +353,9 @@ def parse_args():
     parser.add_argument("--real-eval", default=None,
                         help="optional separate JSONL evaluation file; never used for fitting or tuning")
     parser.add_argument("--seed", type=int, default=cfg.SEED)
-    parser.add_argument("--c", type=float, default=8.0,
+    parser.add_argument("--c", type=float, default=32.0,
                         help="inverse regularization strength (ignored with --tune)")
-    parser.add_argument("--qty-weight", type=float, default=3.0,
+    parser.add_argument("--qty-weight", type=float, default=6.0,
                         help="scale of the bedroom-count features (ignored with --tune)")
     parser.add_argument("--min-df", type=int, default=2)
     parser.add_argument("--no-char", action="store_true",
@@ -315,6 +429,7 @@ def main():
         },
         "real_evaluation": None,
     }
+    real_rows = None
     if args.real_eval:
         real_path = project_path(args.real_eval)
         if real_path in {train_path.resolve(), val_path.resolve(), test_path.resolve()}:
@@ -332,10 +447,14 @@ def main():
     for split, rows in (("validation", val_rows), ("test", test_rows)):
         write_confusion_csv(model_dir / f"confusion_matrix_{split}.csv",
                             metrics["splits"][split]["confusion_matrix"])
+        write_confusion_csv(model_dir / f"confusion_matrix_{split}_hybrid.csv",
+                            metrics["splits"][split]["hybrid_confusion_matrix"])
         write_error_csv(model_dir / f"errors_{split}.csv", model, rows)
     if metrics["real_evaluation"]:
         write_confusion_csv(model_dir / "confusion_matrix_real_evaluation.csv",
                             metrics["real_evaluation"]["confusion_matrix"])
+        write_confusion_csv(model_dir / "confusion_matrix_real_evaluation_hybrid.csv",
+                            metrics["real_evaluation"]["hybrid_confusion_matrix"])
         write_error_csv(model_dir / "errors_real_evaluation.csv", model, real_rows)
 
     metadata = {
@@ -354,12 +473,14 @@ def main():
     print(f"Saved model and reports to: {model_dir}")
     for split in ("validation", "test"):
         report = metrics["splits"][split]
-        print(f"{split:12} accuracy={report['accuracy']:.4f} macro-F1={report['macro_f1']:.4f}")
+        print(f"{split:12} model accuracy={report['accuracy']:.4f} macro-F1={report['macro_f1']:.4f}"
+              f" | hybrid accuracy={report['hybrid_accuracy']:.4f} macro-F1={report['hybrid_macro_f1']:.4f}")
     rule = metrics["rule_only_accuracy_labels_0_to_5"]
     print(f"rule-only parser accuracy (labels 0-5): val={rule['validation']:.4f} test={rule['test']:.4f}")
     if metrics["real_evaluation"]:
         report = metrics["real_evaluation"]
-        print(f"real eval    accuracy={report['accuracy']:.4f} macro-F1={report['macro_f1']:.4f}")
+        print(f"real eval    model accuracy={report['accuracy']:.4f} macro-F1={report['macro_f1']:.4f}"
+              f" | hybrid accuracy={report['hybrid_accuracy']:.4f} macro-F1={report['hybrid_macro_f1']:.4f}")
 
 
 if __name__ == "__main__":
