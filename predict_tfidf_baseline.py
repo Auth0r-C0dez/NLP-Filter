@@ -10,7 +10,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 # Importing this module is required so joblib can unpickle QuantityFeatures.
-from train_tfidf_baseline import extract_bedrooms  # noqa: E402,F401
+from train_tfidf_baseline import extract_bedrooms, hybrid_label  # noqa: E402,F401
 
 MAX_BEDROOM_CLASS = 5
 NOT_RELATED_ID = 6
@@ -30,7 +30,7 @@ def parse_args():
     parser.add_argument("--min-confidence", type=float, default=0.5,
                         help="flag predictions whose top probability is below this value")
     parser.add_argument("--hybrid", action="store_true",
-                        help="let the rule parser's count override bedroom-class predictions")
+                        help="apply rule safety net (parser count wins; commerce text -> class 6)")
     return parser.parse_args()
 
 
@@ -62,10 +62,8 @@ def main():
         parsed_total, mentions, _ = extract_bedrooms(text)
         parsed_class = min(parsed_total, MAX_BEDROOM_CLASS)
 
-        label, override = model_label, False
-        if args.hybrid and model_label != NOT_RELATED_ID and mentions > 0:
-            label = parsed_class
-            override = label != model_label
+        label = hybrid_label(model_label, text) if args.hybrid else model_label
+        override = label != model_label
 
         result = {
             "text": text,
