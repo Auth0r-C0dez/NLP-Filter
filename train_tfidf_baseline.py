@@ -4,8 +4,11 @@ Features:
   * rule-based bedroom-count parser that follows the project's labeling rules
     (guest rooms / kids rooms count as bedrooms), tolerates typos, and understands
     "2 bedrooms", "bedrooms: 2", "3BHK", "2+1 BHK" and counts summed across mentions
-  * parsed count is fed to the model as explicit features
-  * optional hybrid override (parser count wins when the model predicts a bedroom class)
+  * headline counts ("3 bedroom layout with master bedroom, guest room") are treated
+    as the total, so the breakdown is not added a second time
+  * commerce / floor-plan intent cues (rent, price, mattress vs layout, design, ...)
+  * parsed count and intent cues are fed to the model as explicit features
+  * optional hybrid override (parser count wins; commerce text without a plan cue -> class 6)
   * optional tuning that uses the validation split ONLY
   * rule-only / hybrid diagnostics and per-split error CSVs
 """
@@ -45,10 +48,30 @@ NUMBER_WORDS = {
 MAX_REASONABLE = 20
 MAX_SKIP = 2          # modifier words allowed between a number and its room word
 TOTAL_BUCKETS = 7     # totals 0..5 get a column each, 6 means "6 or more"
+EXTRA_FEATURES = 5    # mentioned, multiple, explicit, commerce cue, plan cue
 
 BED_EXACT = {"bed", "beds", "bhk", "bhks", "br", "brs", "bdrm", "bdrms",
              "bedrm", "bedrms"}
 BREAKERS = {",", ";", ":", "&", ".", "\n"}
+
+# Headline count followed by a breakdown: "3 bedroom layout with master bedroom, ..."
+HEADLINE_NOUNS = {"layout", "layouts", "plan", "plans", "house", "home", "flat",
+                  "apartment", "villa", "bungalow", "unit", "design", "floorplan"}
+BREAKDOWN_CUES = {"with", "including", "include", "includes", "comprising",
+                  "having", "consisting", "containing", "featuring", "has"}
+
+# Intent cues: commerce / sleep text vs floor-plan text
+COMMERCE_WORDS = {"rent", "rental", "rented", "renting", "lease", "leasing",
+                  "price", "prices", "pricing", "cost", "costs", "buy", "buying",
+                  "sale", "sell", "selling", "mortgage", "emi", "brokerage",
+                  "broker", "deposit", "mattress", "mattresses", "pillow",
+                  "sleep", "sleeping", "insomnia"}
+COMMERCE_PHRASES = ("how much", "per month", "near me", "for sale", "for rent",
+                    "real estate")
+PLAN_WORDS = {"layout", "blueprint", "design", "generate", "draw", "sketch",
+              "comprising", "requirements", "architect", "architectural",
+              "elevation", "vastu"}
+_FLOOR_PLAN_RE = re.compile(r"\bfloor\s*-?\s*plans?\b")
 
 _STOP_BASE = {
     "and", "with", "plus", "or", "in", "on", "of", "for", "at", "to", "by",
@@ -65,6 +88,22 @@ for _room in getattr(cfg, "OTHER_ROOMS", []):
 _TOKEN_RE = re.compile(r"\d+\.\d+|\d+|[a-z']+|[,;:&.\n]")
 _PLUS_RE = re.compile(r"(\d+)\s*\+\s*(\d+)(?=\s*-?\s*(?:bhk|br|bedroom))")
 _SPLIT_BED_RE = re.compile(r"\bbed\s+rooms?\b")
+
+
+def has_commerce_cue(text):
+    lowered = text.lower()
+    words = set(re.findall(r"[a-z]+", lowered))
+    return bool(words & COMMERCE_WORDS) or any(p in lowered for p in COMMERCE_PHRASES)
+
+
+def has_plan_cue(text):
+    lowered = text.lower()
+    return bool(set(re.findall(r"[a-z]+", lowered)) & PLAN_WORDS) or bool(
+        _FLOOR_PLAN_RE.search(lowered))
+
+
+def is_commerce_without_plan(text):
+    return has_commerce_cue(text) and not has_plan_cue(text)
 
 
 def _osa(a, b):
@@ -158,38 +197,55 @@ def _quantity(tokens, i):
 
 
 def extract_bedrooms(text):
-    """Return (total_bedrooms, mention_count, explicit_number_count)."""
+    """Return (total_bedrooms, mention_count, explicit_number_count).
+
+    If a headline count ("3 bedroom layout") is followed by a breakdown
+    ("with master bedroom, guest room"), the headline is the total and the
+    breakdown mentions are not added again.
+    """
     tokens = _tokenize(text)
-    total = mentions = explicit = 0
+    found = []  # (token index, quantity, explicit?)
     for i, tok in enumerate(tokens):
         is_head = _is_bed_head(tok) or (
             i > 0 and _is_room_word(tok) and _is_guest_or_kids(tokens[i - 1]))
         if not is_head:
             continue
         qty = _quantity(tokens, i)
-        if qty is None:
-            qty = 1
-        else:
-            explicit += 1
-        total += qty
-        mentions += 1
+        found.append((i, 1 if qty is None else qty, qty is not None))
+
+    mentions = len(found)
+    explicit = sum(1 for _, _, was_explicit in found if was_explicit)
+    total = sum(qty for _, qty, _ in found)
+
+    for i, _, was_explicit in found:
+        if was_explicit and i + 1 < len(tokens) and tokens[i + 1] in HEADLINE_NOUNS:
+            cue = next((k for k in range(i + 2, len(tokens))
+                        if tokens[k] in BREAKDOWN_CUES), None)
+            if cue is not None and any(pos > cue for pos, _, _ in found):
+                total = sum(qty for pos, qty, _ in found if pos < cue)
+            break
     return total, mentions, explicit
 
 
+def hybrid_label(model_label, text):
+    """Rule safety net: commerce text with no plan cue -> class 6, else parser count wins."""
+    if model_label == cfg.NOT_RELATED_ID:
+        return model_label
+    if is_commerce_without_plan(text):
+        return cfg.NOT_RELATED_ID
+    total, mentions, _ = extract_bedrooms(text)
+    if mentions > 0:
+        return min(total, cfg.MAX_BEDROOM_CLASS)
+    return model_label
+
+
 def hybrid_predictions(model, texts):
-    """Model prediction, except the parser's count wins for bedroom-class predictions."""
-    predictions = model.predict(texts).tolist()
-    final = []
-    for text, label in zip(texts, predictions):
-        total, mentions, _ = extract_bedrooms(text)
-        if label != cfg.NOT_RELATED_ID and mentions > 0:
-            label = min(total, cfg.MAX_BEDROOM_CLASS)
-        final.append(label)
-    return final
+    return [hybrid_label(label, text)
+            for text, label in zip(texts, model.predict(texts).tolist())]
 
 
 class QuantityFeatures(BaseEstimator, TransformerMixin):
-    """Sparse features describing the parsed bedroom count."""
+    """Sparse features: parsed bedroom count plus commerce / floor-plan intent cues."""
 
     def __init__(self, weight=3.0):
         self.weight = weight
@@ -198,13 +254,15 @@ class QuantityFeatures(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X):
-        rows = np.zeros((len(X), TOTAL_BUCKETS + 3), dtype=np.float64)
+        rows = np.zeros((len(X), TOTAL_BUCKETS + EXTRA_FEATURES), dtype=np.float64)
         for index, text in enumerate(X):
             total, mentions, explicit = extract_bedrooms(text)
             rows[index, min(total, TOTAL_BUCKETS - 1)] = 1.0
             rows[index, TOTAL_BUCKETS] = 1.0 if mentions else 0.0
             rows[index, TOTAL_BUCKETS + 1] = 1.0 if mentions > 1 else 0.0
             rows[index, TOTAL_BUCKETS + 2] = 1.0 if explicit else 0.0
+            rows[index, TOTAL_BUCKETS + 3] = 1.0 if has_commerce_cue(text) else 0.0
+            rows[index, TOTAL_BUCKETS + 4] = 1.0 if has_plan_cue(text) else 0.0
         return sparse.csr_matrix(rows * self.weight)
 
 
@@ -261,7 +319,7 @@ def evaluate(model, rows):
     texts = [text for text, _ in rows]
     y_true = [label for _, label in rows]
     y_pred = model.predict(texts).tolist()
-    y_hybrid = hybrid_predictions(model, texts)
+    y_hybrid = [hybrid_label(label, text) for text, label in zip(texts, y_pred)]
     matrix = confusion_matrix(y_true, y_pred, labels=CLASS_IDS)
     hybrid_matrix = confusion_matrix(y_true, y_hybrid, labels=CLASS_IDS)
     report = classification_report(y_true, y_pred, labels=CLASS_IDS,
@@ -307,7 +365,7 @@ def write_confusion_csv(path, matrix):
 
 
 def write_error_csv(path, model, rows):
-    """Model-only errors plus the rows where the rule parser alone is wrong."""
+    """Model-only errors, hybrid errors, and rows where the rule parser alone is wrong."""
     texts = [text for text, _ in rows]
     probabilities = model.predict_proba(texts)
     predictions = probabilities.argmax(axis=1)
@@ -322,13 +380,17 @@ def write_error_csv(path, model, rows):
             if predicted != label:
                 writer.writerow(["model", text, label, predicted,
                                  f"{scores[pred_index]:.3f}", parsed])
+            hybrid = hybrid_label(predicted, text)
+            if hybrid != label:
+                writer.writerow(["hybrid", text, label, hybrid,
+                                 f"{scores[pred_index]:.3f}", parsed])
             if label != cfg.NOT_RELATED_ID and min(parsed, cfg.MAX_BEDROOM_CLASS) != label:
                 writer.writerow(["parser", text, label, "", "", parsed])
 
 
 def tune(args, train_rows, val_rows):
     """Pick C and quantity weight by validation macro-F1 only."""
-    c_grid, weight_grid = [2.0, 8.0, 32.0, 128.0], [3.0, 6.0, 10.0]
+    c_grid, weight_grid = [0.5, 2.0, 8.0, 32.0], [3.0, 6.0, 10.0]
     train_texts = [text for text, _ in train_rows]
     train_labels = [label for _, label in train_rows]
     best, table = None, []
@@ -353,9 +415,9 @@ def parse_args():
     parser.add_argument("--real-eval", default=None,
                         help="optional separate JSONL evaluation file; never used for fitting or tuning")
     parser.add_argument("--seed", type=int, default=cfg.SEED)
-    parser.add_argument("--c", type=float, default=32.0,
+    parser.add_argument("--c", type=float, default=2.0,
                         help="inverse regularization strength (ignored with --tune)")
-    parser.add_argument("--qty-weight", type=float, default=6.0,
+    parser.add_argument("--qty-weight", type=float, default=3.0,
                         help="scale of the bedroom-count features (ignored with --tune)")
     parser.add_argument("--min-df", type=int, default=2)
     parser.add_argument("--no-char", action="store_true",
