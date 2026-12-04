@@ -408,10 +408,10 @@ def tune(args, train_rows, val_rows):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", default="out_t",
+    parser.add_argument("--data-dir", default="jdataset",
                         help="folder with train.jsonl, val.jsonl, and test.jsonl")
     parser.add_argument("--model-dir", default=None,
-                        help="artifact output folder (default: models/tfidf_logreg_<data-folder>)")
+                        help="artifact output folder (defaults to a dataset-specific models folder)")
     parser.add_argument("--real-eval", default=None,
                         help="optional separate JSONL evaluation file; never used for fitting or tuning")
     parser.add_argument("--seed", type=int, default=cfg.SEED)
@@ -425,6 +425,8 @@ def parse_args():
     parser.add_argument("--class-weight", default=None, choices=[None, "balanced"])
     parser.add_argument("--tune", action="store_true",
                         help="grid-search C and quantity weight on the validation split only")
+    parser.add_argument("--train-all", action="store_true",
+                        help="fit the final saved model on train + validation + test after reporting holdout metrics")
     return parser.parse_args()
 
 
@@ -449,8 +451,13 @@ def main():
     if missing:
         raise ValueError(f"Training split is missing label IDs: {missing}")
 
+    default_model_name = (
+        "tfidf_qty_jdataset_all" if data_dir.name == "jdataset" and args.train_all else
+        "tfidf_qty_jdataset" if data_dir.name == "jdataset" else
+        f"tfidf_logreg_{data_dir.name}"
+    )
     model_dir = (project_path(args.model_dir) if args.model_dir else
-                 PROJECT_DIR / "models" / f"tfidf_logreg_{data_dir.name}")
+                 PROJECT_DIR / "models" / default_model_name)
     model_dir.mkdir(parents=True, exist_ok=True)
 
     tuning_table = None
@@ -464,8 +471,8 @@ def main():
                            not args.no_char, args.class_weight)
         model.fit([text for text, _ in train_rows], [label for _, label in train_rows])
 
+    selection_model = model
     model_path = model_dir / "model.joblib"
-    joblib.dump(model, model_path)
     metrics = {
         "model": "word_char_tfidf_plus_quantity_features_logistic_regression",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -491,6 +498,25 @@ def main():
         },
         "real_evaluation": None,
     }
+    final_training_rows = train_rows + val_rows + test_rows if args.train_all else train_rows
+    metrics["final_model_training"] = {
+        "mode": "all_splits" if args.train_all else "train_split",
+        "row_count": len(final_training_rows),
+        "files": [str(train_path), str(val_path), str(test_path)] if args.train_all else [str(train_path)],
+        "includes_validation": bool(args.train_all),
+        "includes_test": bool(args.train_all),
+        "validation_test_metrics_note": (
+            "Validation and test metrics were measured with the selection model fit on train.jsonl "
+            "before the final all-splits refit." if args.train_all else
+            "Validation and test rows were not used to fit the saved model."
+        ),
+    }
+    if args.train_all:
+        print(f"Refitting final model on all {len(final_training_rows)} labeled rows...")
+        model = make_model(args.seed, c_value, args.min_df, qty_weight,
+                           not args.no_char, args.class_weight)
+        model.fit([text for text, _ in final_training_rows],
+                  [label for _, label in final_training_rows])
     real_rows = None
     if args.real_eval:
         real_path = project_path(args.real_eval)
@@ -511,13 +537,15 @@ def main():
                             metrics["splits"][split]["confusion_matrix"])
         write_confusion_csv(model_dir / f"confusion_matrix_{split}_hybrid.csv",
                             metrics["splits"][split]["hybrid_confusion_matrix"])
-        write_error_csv(model_dir / f"errors_{split}.csv", model, rows)
+        write_error_csv(model_dir / f"errors_{split}.csv", selection_model, rows)
     if metrics["real_evaluation"]:
         write_confusion_csv(model_dir / "confusion_matrix_real_evaluation.csv",
                             metrics["real_evaluation"]["confusion_matrix"])
         write_confusion_csv(model_dir / "confusion_matrix_real_evaluation_hybrid.csv",
                             metrics["real_evaluation"]["hybrid_confusion_matrix"])
         write_error_csv(model_dir / "errors_real_evaluation.csv", model, real_rows)
+
+    joblib.dump(model, model_path)
 
     metadata = {
         "model_type": metrics["model"],
@@ -527,12 +555,18 @@ def main():
         "input_field": "text",
         "prediction_field": "label",
         "training_data": str(train_path),
+        "training_data_files": metrics["final_model_training"]["files"],
+        "training_row_count": metrics["final_model_training"]["row_count"],
+        "training_mode": metrics["final_model_training"]["mode"],
+        "validation_and_test_used_for_final_fit": bool(args.train_all),
         "real_evaluation_used_for_training": False,
     }
     (model_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     (model_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
     print(f"Saved model and reports to: {model_dir}")
+    if args.train_all:
+        print("Validation/test scores above are from the train-only selection model; the saved final model includes those splits.")
     for split in ("validation", "test"):
         report = metrics["splits"][split]
         print(f"{split:12} model accuracy={report['accuracy']:.4f} macro-F1={report['macro_f1']:.4f}"
