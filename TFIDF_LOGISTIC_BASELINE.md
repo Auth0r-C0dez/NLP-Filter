@@ -1,44 +1,16 @@
-# TF-IDF + Logistic Regression Baseline
+# TF-IDF + Logistic Regression: training and prediction
 
-This guide covers the first classifier for the bedroom-count project. It is a simple local baseline that can be trained and used before trying a larger model such as DeBERTa-v3.
+## What the classifier does
 
-## 1. What this baseline does
+The classifier reads a short request and predicts one of seven labels: 0 to 5 bedrooms, or unrelated to floor planning (label 6). It combines word TF-IDF features, character TF-IDF features, a typo-tolerant bedroom-count parser, and explicit quantity/intent features in a Logistic Regression model. The optional `--hybrid` prediction mode applies the count and commerce rules after the model prediction.
 
-The model reads one text prompt and predicts one of seven labels:
+## Dataset format
 
-| ID | Label |
-|---:|---|
-| 0 | 0 bedroom |
-| 1 | 1 bedroom |
-| 2 | 2 bedrooms |
-| 3 | 3 bedrooms |
-| 4 | 4 bedrooms |
-| 5 | 5 bedrooms (five or more when overflow policy is `fold`) |
-| 6 | not related to floor planning or architecture in general |
+The default source folder is `jdataset/`. It must contain `train.jsonl`, `val.jsonl`, and `test.jsonl`. Each non-empty JSONL row needs a non-empty string `text` and an integer `label` from 0 to 6; additional fields are ignored. The current folder contains 14,829 train rows, 2,161 validation rows, and 2,159 test rows.
 
-The model uses two TF-IDF views of each prompt:
+## Set up in VS Code
 
-- **Word TF-IDF** uses single words and two-word phrases. It can learn patterns such as “3 bedrooms”, “studio apartment”, and room names.
-- **Character TF-IDF** uses character pieces of length 3 to 5. It can recognize slightly misspelled words such as `bedrom` or `bedrrom` as similar to `bedroom`.
-
-Logistic Regression learns how those text features relate to each label. It returns a predicted class and class probabilities. There is no LLM call in training or prediction.
-
-The initial settings are deliberately fixed in the script: word n-grams `(1, 2)`, character n-grams `(3, 5)`, `min_df=2`, `C=2.0`, `max_iter=2000`, and seed `42`. This gives a repeatable starting point, not a tuned final model.
-
-## 2. Files
-
-| File | Role |
-|---|---|
-| `train_tfidf_baseline.py` | Loads `train.jsonl`, fits the vectorizer and classifier, evaluates validation/test, and saves the model plus reports. It can optionally evaluate a separate JSONL file. |
-| `predict_tfidf_baseline.py` | Loads a saved model and predicts labels for supplied text. |
-| `requirements.txt` | Includes scikit-learn and joblib for training and prediction. |
-| `config.py` | Supplies the seven label names and default random seed. |
-
-All paths in the examples below are relative to this project folder. The scripts resolve relative paths from the folder containing the scripts, so commands also work when launched from another current directory.
-
-## 3. Install dependencies in VS Code
-
-Open this folder in VS Code. In its PowerShell terminal, create and activate the virtual environment, then install the requirements:
+Open the project root in VS Code and run this in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -47,133 +19,46 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-In VS Code, run **Python: Select Interpreter** and select this project's `.venv`. The existing environment may need the new packages even if it was already created:
+Select `.venv\Scripts\python.exe` in VS Code. If the environment already exists, install any missing requirements with `pip install -r requirements.txt`.
+
+## Train the final model on all three splits
 
 ```powershell
-python -m pip install -r requirements.txt
+python train_tfidf_baseline.py --data-dir jdataset --train-all --real-eval eval_set/real_test.jsonl
 ```
 
-The new direct packages are `scikit-learn` and `joblib`. They are CPU-friendly and do not require a GPU. The runtime classifier does not need PyTorch or Transformers.
+`--train-all` first measures validation/test metrics with a selection model fit only on `train.jsonl`. Then it refits the final saved model on all 19,149 labeled rows across train, validation, and test. The output goes to `models/tfidf_qty_jdataset_all/`; this keeps existing model folders unchanged. `metrics.json` records the exact training mode, row count, and files.
 
-## 4. Make sure the dataset is ready
+Because validation and test rows are included in the final fit, their reported scores are not independent scores for that final model. They describe the train-only selection model before the final refit. `eval_set/real_test.jsonl` is not included in training and is evaluated using the saved all-data model. Keep that human-written set separate from model tuning.
 
-The training script expects these three files inside the dataset folder:
+Without `--train-all`, the script uses only `train.jsonl` for fitting and saves validation/test metrics as held-out evaluations. `--tune` selects `C` and quantity-feature weight using validation data; it can be combined with `--train-all`, in which case the selected settings are refit on all three splits.
 
-```text
-out_t/
-  train.jsonl
-  val.jsonl
-  test.jsonl
-```
+The saved artifact includes `model.joblib`, `metadata.json`, `metrics.json`, confusion matrices, and error reports. Keep `train_tfidf_baseline.py` alongside the artifact because the saved model refers to its custom feature transformer.
 
-The rows must have at least a non-empty `text` field and an integer `label` from 0 to 6. Additional data-generation fields such as `spans`, `bedrooms`, `source`, `llm`, and `group` are ignored by the classifier. The script checks that the training split contains every class.
+## Predict one or more prompts
 
-Create the template-only dataset if it does not exist or needs to be regenerated:
+The predictor defaults to the new all-data artifact after training:
 
 ```powershell
-python build_dataset.py --no-llm --n-total 5000 --out-dir out_t
+python predict_tfidf_baseline.py --hybrid "Design a home with two bedrooms and a kitchen."
+python predict_tfidf_baseline.py --model-dir models/tfidf_qty_jdataset_all "3BHK layout with a kitchen"
 ```
 
-Do not run the data builder into the same folder while model training is using it. Keep a copy of the selected data if you later change the bedroom definition or overflow policy, because those changes alter labels.
+The result is JSON with the predicted class, confidence, parsed count, and top three classes.
 
-## 5. Train the baseline
+## Predict from a file
 
-From the project folder:
+A plain text file contains one prompt per line. A JSONL file uses the same format as the dataset and needs a `text` field on every row. Format is detected from the `.jsonl` extension, or can be specified explicitly.
 
 ```powershell
-python train_tfidf_baseline.py --data-dir out_t --model-dir models/tfidf_logreg_out_t
+python predict_tfidf_baseline.py --input-file prompts.txt --output-file predictions.jsonl
+python predict_tfidf_baseline.py --input-file jdataset/test.jsonl --input-format jsonl --output-file predictions.jsonl
 ```
 
-The model is fitted only to `out_t/train.jsonl`. `val.jsonl` and `test.jsonl` are used only for reporting. The command prints accuracy and macro-F1 for both. Macro-F1 gives equal importance to all seven labels, so it is useful alongside accuracy for this task.
+When a JSONL row has a `label`, each result also contains `actual_label` and `correct`. Prediction outputs are JSONL when `--output-file` is provided, with one result per line.
 
-Training creates this folder:
+## Reading metrics and common errors
 
-```text
-models/tfidf_logreg_out_t/
-  model.joblib
-  metadata.json
-  metrics.json
-  confusion_matrix_validation.csv
-  confusion_matrix_test.csv
-```
+Accuracy is the share of exact class matches. Macro-F1 averages the F1 score of each of the seven classes equally. Confusion matrix rows are actual labels and columns are predicted labels.
 
-`model.joblib` holds the complete text vectorizers and Logistic Regression classifier. `metadata.json` records the label mapping and input/output fields. `metrics.json` contains accuracy, macro-F1, weighted-F1, per-class scores, and the confusion matrices. CSV confusion matrices use actual labels as rows and predicted labels as columns; row and column IDs follow the 0–6 order shown above.
-
-You can change the output folder or a small number of fixed baseline settings:
-
-```powershell
-python train_tfidf_baseline.py --data-dir out_m --model-dir models/tfidf_logreg_out_m
-python train_tfidf_baseline.py --data-dir out_t --c 1.0 --min-df 2
-```
-
-Use `out_t` for the first baseline because it has only template-generated floor-plan wording and built-in negatives. `out_m` is a useful second comparison, but it contains wording from the offline mock and its artifacts. These are not results from real LLMs.
-
-## 6. Predict a prompt
-
-After training, pass one or more prompts as quoted command-line text:
-
-```powershell
-python predict_tfidf_baseline.py --model-dir models/tfidf_logreg_out_t "Design a home with two bedrooms and a kitchen."
-```
-
-The program prints one JSON object per prompt with the predicted ID, label name, and three most likely classes. Example shape:
-
-```json
-{"text":"Design a home with two bedrooms and a kitchen.","label":2,"label_name":"2 bedrooms","top_3":[...]}
-```
-
-For multiple prompts, use a UTF-8 text file with one prompt per line:
-
-```powershell
-python predict_tfidf_baseline.py --model-dir models/tfidf_logreg_out_t --input-file prompts.txt
-```
-
-The prediction script does not need the original JSONL datasets after the model folder has been saved. Only load `model.joblib` files you trust; joblib uses Python pickle internally.
-
-## 7. Evaluate on the human-written set only at the end
-
-The project currently has `eval_set/real_test.jsonl` with 112 examples, 16 for each label. The training program does not read it by default. Keep it separate from training and all model-setting decisions.
-
-After you have finished choosing the baseline settings and do not plan to tune from the result, you can run the one-time held-out evaluation:
-
-```powershell
-python train_tfidf_baseline.py --data-dir out_t --model-dir models/tfidf_logreg_out_t --real-eval eval_set/real_test.jsonl
-```
-
-The real file is only passed to `predict` and metrics code; it is never used in `fit`. Its metrics are added under `real_evaluation` in `metrics.json`, and a separate confusion matrix is saved. Do not change `C`, n-grams, the data, or label rules based on this result and then report the same set as an untouched final test. If you need to tune or compare many models, create another held-out set or use validation data for those decisions.
-
-The examples in this folder contain `text` and `label`, which is the format the script expects. Do not copy this file into `out_t` or include it in the generated training splits.
-
-## 8. Read the metrics
-
-- **Accuracy**: fraction of prompts assigned the exact correct class.
-- **Macro-F1**: F1 is calculated per class, then the seven scores are averaged equally. This helps reveal a class that performs poorly even when it is less common.
-- **Per-class precision**: among examples predicted as a class, how many were correct.
-- **Per-class recall**: among examples truly in a class, how many were found.
-- **Confusion matrix**: each row is the true label and each column is the model prediction. Large off-diagonal values show which labels are confused.
-
-Review errors between 4 and 5, and between bedroom classes and class 6. In particular, check whether hard negatives that mention “bedroom” are mistaken for a count request. Synthetic test performance is only a pipeline baseline; the human-written prompts are a better estimate of actual usefulness.
-
-## 9. What comes after this baseline
-
-The intended stronger model is DeBERTa-v3, starting with a small checkpoint and trying a base checkpoint only if the available compute and evaluation results justify it. That is a separate fine-tuning step and is not implemented by these two scripts. The baseline gives you a fast reference score and a working local prediction interface before introducing a transformer model.
-
-When adding DeBERTa later, keep the same data splits, use only `text` and `label`, select settings with validation data, save the label mapping with the checkpoint, and keep the human-written evaluation set untouched until the agreed final evaluation.
-
-## 10. Troubleshooting
-
-**`ModuleNotFoundError: sklearn` or `joblib`**
-
-Select the project `.venv` in VS Code, activate it, and run `pip install -r requirements.txt`.
-
-**Missing `train.jsonl`, `val.jsonl`, or `test.jsonl`**
-
-Generate them with the data-builder command in section 4 or point `--data-dir` at the correct output folder.
-
-**Training split missing a class**
-
-The script stops instead of silently training an incomplete classifier. Check `stats.json`, regenerate the dataset with all labels represented, and run training again.
-
-**Model artifact not found during prediction**
-
-Train first and pass the same `--model-dir` to the predictor that you passed to the training script.
+If a split file is missing, check that `--data-dir` points to the folder containing all three split files. If a model artifact is missing during prediction, train first or pass the correct `--model-dir`. Only load joblib model artifacts created by this project, because joblib uses Python pickle internally.
