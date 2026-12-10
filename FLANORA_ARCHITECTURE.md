@@ -1,7 +1,5 @@
 # Flanora classifier: root project guide
 
-This guide describes the code at the top level of `F:\Floor\Trial`. The root trainer and predictor work with the current `jdataset` folder. Other copies of the code elsewhere in the project are not needed to run these commands.
-
 ## Simple project map
 
 ```text
